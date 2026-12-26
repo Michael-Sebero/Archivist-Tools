@@ -8,7 +8,7 @@ import random
 import string
 import re
 from pathlib import Path
-from typing import List, Dict, Set, Optional, Callable, Tuple
+from typing import List, Dict, Set, Optional, Tuple
 from collections import defaultdict
 from datetime import datetime
 import subprocess
@@ -24,11 +24,11 @@ def _is_installed(module_name: str) -> bool:
 
 
 def _pip_install(package: str) -> bool:
-    """Install a package with pip3, using --break-system-packages. Returns True on success."""
+    """Install a package with this interpreter's pip, using --break-system-packages. Returns True on success."""
     print(f"Missing dependency '{package}' — installing...")
     try:
         subprocess.run(
-            ["pip3", "install", "--break-system-packages", package],
+            [sys.executable, "-m", "pip", "install", "--break-system-packages", package],
             check=True,
             capture_output=True,
             text=True,
@@ -37,8 +37,8 @@ def _pip_install(package: str) -> bool:
     except subprocess.CalledProcessError as e:
         print(f"  Failed to install '{package}': {e.stderr.strip() if e.stderr else e}")
         return False
-    except FileNotFoundError:
-        print("  pip3 not found on this system; skipping auto-install")
+    except OSError as e:
+        print(f"  Could not run pip: {e}")
         return False
 
 
@@ -89,25 +89,20 @@ def get_key():
     old_settings = termios.tcgetattr(fd)
     try:
         tty.setraw(fd)
-        ch = sys.stdin.read(1)
-        
-        # Handle escape sequences (arrow keys)
-        if ch == '\x1b':
-            ch2 = sys.stdin.read(1)
-            if ch2 == '[':
-                ch3 = sys.stdin.read(1)
-                if ch3 == 'A':
-                    return 'UP'
-                elif ch3 == 'B':
-                    return 'DOWN'
-        elif ch in '\r\n':
-            return 'ENTER'
-        elif ch == '\x03':  # Ctrl+C
-            return 'CTRL_C'
-        
-        return ch
+        # One read returns a whole escape sequence, so a lone Esc does not block
+        data = os.read(fd, 8)
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+    
+    if data in (b'\x1b[A', b'\x1bOA'):
+        return 'UP'
+    if data in (b'\x1b[B', b'\x1bOB'):
+        return 'DOWN'
+    if data[:1] in (b'\r', b'\n'):
+        return 'ENTER'
+    if data[:1] in (b'\x03', b''):  # Ctrl+C or closed terminal
+        return 'CTRL_C'
+    return data.decode(errors='replace')
 
 
 def clear():
@@ -121,15 +116,15 @@ def clear():
 
 class Config:
     """Central configuration"""
-    CHUNK_SIZE = 8192
+    CHUNK_SIZE = 1 << 20
     LOG_DIR = Path.home() / "Desktop"
     
     # File type definitions
-    IMAGE_EXTS = {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.svg', '.ico', '.heic', '.webp', '.tiff'}
+    IMAGE_EXTS = {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.svg', '.ico', '.heic', '.heif', '.webp', '.tif', '.tiff'}
     VIDEO_EXTS = {'.webm', '.mp4', '.mov', '.flv', '.avi', '.mkv', '.wmv', '.rmvb', '.3gp', '.m4v'}
     AUDIO_EXTS = {'.m4a', '.mp3', '.ogg', '.opus', '.flac', '.alac', '.wav', '.amr', '.aac', '.m4b', '.m4p'}
     DOCUMENT_EXTS = {'.txt', '.doc', '.docx', '.pdf', '.ppt', '.pptx', '.xls', '.xlsx', '.odt'}
-    ARCHIVE_EXTS = {'.zip', '.tar', '.tar.gz', '.rar', '.gz', '.7z'}
+    ARCHIVE_EXTS = {'.zip', '.tar', '.tgz', '.gz', '.bz2', '.xz', '.zst', '.rar', '.7z'}
     MEDIA_EXTS = IMAGE_EXTS | VIDEO_EXTS
 
 
@@ -145,7 +140,7 @@ class FileHash:
                 while chunk := f.read(Config.CHUNK_SIZE):
                     hash_obj.update(chunk)
             return hash_obj.hexdigest()
-        except (FileNotFoundError, PermissionError) as e:
+        except OSError as e:
             raise IOError(f"Failed to hash {filepath}: {e}")
     
     @staticmethod
@@ -179,14 +174,24 @@ class PathUtils:
             return path
     
     @staticmethod
+    def get_directory(prompt: str = "Directory path: ") -> Path:
+        """Get an existing directory from user input"""
+        while True:
+            path = PathUtils.get_valid_path(prompt)
+            if path.is_dir():
+                return path
+            print(f"Error: Not a directory: {path}")
+    
+    @staticmethod
     def sanitize_filename(name: str, replacement: str = '_') -> str:
         """Remove invalid characters from filename"""
-        return re.sub(r'[<>:"/\\|?*]', replacement, name).strip()
+        name = re.sub(r'[<>:"/\\|?*]', replacement, name).strip()
+        return replacement if name in {'.', '..'} else name
     
     @staticmethod
     def ensure_unique(filepath: Path) -> Path:
         """Ensure filepath is unique by adding counter if needed"""
-        if not filepath.exists():
+        if not os.path.lexists(filepath):
             return filepath
         
         stem = filepath.stem
@@ -196,9 +201,26 @@ class PathUtils:
         
         while True:
             new_path = parent / f"{stem}_{counter}{suffix}"
-            if not new_path.exists():
+            if not os.path.lexists(new_path):
                 return new_path
             counter += 1
+    
+    @staticmethod
+    def rename(source: Path, new_name: str) -> Path:
+        """Rename within the same folder without ever replacing another file"""
+        target = source.with_name(new_name)
+        if os.path.lexists(target) and not (source.exists() and target.exists() and source.samefile(target)):
+            target = PathUtils.ensure_unique(target)
+        source.rename(target)
+        return target
+    
+    @staticmethod
+    def move_into(source: Path, target_dir: Path) -> Path:
+        """Move a file into a folder without ever replacing another file"""
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target = PathUtils.ensure_unique(target_dir / source.name)
+        shutil.move(str(source), str(target))
+        return target
 
 
 class UserInput:
@@ -219,21 +241,26 @@ class FileScanner:
     """File system scanning utilities"""
     
     @staticmethod
-    def scan(directory: Path, extensions: Set[str] = None, recursive: bool = False) -> List[Path]:
-        """Scan directory for files with specified extensions"""
+    def scan(directory: Path, extensions: Optional[Set[str]] = None, recursive: bool = False,
+             symlinks: bool = False) -> List[Path]:
+        """Scan directory for regular files (and symlinks, if asked) with specified extensions"""
         files = []
+        
+        def wanted(path: Path) -> bool:
+            if path.is_symlink():
+                return symlinks
+            return path.is_file()
         
         if recursive:
             for root, _, filenames in os.walk(directory):
                 for filename in filenames:
                     filepath = Path(root) / filename
-                    if extensions is None or filepath.suffix.lower() in extensions:
+                    if (extensions is None or filepath.suffix.lower() in extensions) and wanted(filepath):
                         files.append(filepath)
         else:
             for item in directory.iterdir():
-                if item.is_file():
-                    if extensions is None or item.suffix.lower() in extensions:
-                        files.append(item)
+                if (extensions is None or item.suffix.lower() in extensions) and wanted(item):
+                    files.append(item)
         
         return sorted(files)
 
@@ -276,13 +303,22 @@ class HashOperations:
             return {}
         
         print(f"Scanning {len(files)} files for duplicates...")
+        by_size = defaultdict(list)
+        for filepath in files:
+            try:
+                by_size[filepath.stat().st_size].append(filepath)
+            except OSError as e:
+                print(f"Error: {e}")
+        
+        # Only files of equal size can be duplicates
+        candidates = sorted(path for group in by_size.values() if len(group) > 1 for path in group)
         hash_map = defaultdict(list)
         
-        for i, filepath in enumerate(files, 1):
+        for i, filepath in enumerate(candidates, 1):
             try:
-                file_hash = FileHash.calculate(filepath)
+                file_hash = FileHash.calculate(filepath, 'sha256')
                 hash_map[file_hash].append(filepath)
-                print(f"\rProgress: {i}/{len(files)}", end='', flush=True)
+                print(f"\rProgress: {i}/{len(candidates)}", end='', flush=True)
             except IOError as e:
                 print(f"\nError: {e}")
         
@@ -322,24 +358,173 @@ class HashOperations:
         print(f"\nDeleted {deleted} duplicate files")
 
 
+class ChecksumOperations:
+    """Checksum lists in the format of sha256sum, so "sha256sum -c" can read them too"""
+    LIST_NAME = "checksums.sha256"
+    
+    @staticmethod
+    def create(directory: Path):
+        """Record the SHA-256 of every file below a directory"""
+        list_path = directory / ChecksumOperations.LIST_NAME
+        if list_path.exists() and not UserInput.yes_no(f"{list_path.name} already exists here. Replace it?"):
+            print("Cancelled")
+            return
+        
+        started = datetime.now().astimezone()
+        hashes, errors = ChecksumOperations._hash_all(directory, list_path)
+        if not hashes:
+            print("No readable files found")
+            return
+        
+        ChecksumOperations._write(list_path, hashes, started)
+        print(f"Recorded {len(hashes)} files in {list_path}")
+        ChecksumOperations._section("Could not be read, not recorded", errors)
+    
+    @staticmethod
+    def verify(target: Path):
+        """Report files that changed, disappeared, moved or were added since the list was made"""
+        list_path = target / ChecksumOperations.LIST_NAME if target.is_dir() else target
+        if not list_path.is_file():
+            print(f"Error: No {ChecksumOperations.LIST_NAME} in {target}. Create one first.")
+            return
+        
+        directory = list_path.parent
+        recorded, created, invalid = ChecksumOperations._read(list_path)
+        if not recorded:
+            print(f"Error: No SHA-256 checksums found in {list_path}")
+            return
+        
+        started = datetime.now().astimezone()
+        current, errors = ChecksumOperations._hash_all(directory, list_path, recorded)
+        unread = {name for name, _ in errors}
+        missing = [n for n in recorded if n not in current and n not in unread]
+        added = [n for n in current if n not in recorded]
+        
+        # A new file with the content of a missing one was moved or renamed
+        by_hash = defaultdict(list)
+        for name in added:
+            by_hash[current[name]].append(name)
+        by_hash.pop(hashlib.sha256().hexdigest(), None)
+        moved = {old: by_hash[recorded[old]].pop(0) for old in missing if by_hash.get(recorded[old])}
+        missing = [n for n in missing if n not in moved]
+        added = [n for n in added if n not in moved.values()]
+        
+        edited, silent = [], []
+        for name in recorded:
+            if name in current and current[name] != recorded[name]:
+                modified = os.stat(directory / name).st_mtime
+                (edited if modified >= created.timestamp() else silent).append(name)
+        
+        intact = sum(current.get(n) == h for n, h in recorded.items())
+        print(f"List from {created:%Y-%m-%d %H:%M}: {len(recorded)} files, {intact} unchanged")
+        section = ChecksumOperations._section
+        section("POSSIBLY CORRUPTED: content changed, modification date did not", silent)
+        section("Missing", missing)
+        section("Could not be read", errors)
+        section("Changed", edited)
+        section("Moved or renamed", list(moved.items()), " -> ")
+        section("Added", added)
+        if invalid:
+            print(f"\n{invalid} lines of the list are not SHA-256 checksums and were ignored")
+        
+        if not (silent or missing or errors or edited or moved or added):
+            print("\nPASS: every file matches")
+            return
+        failed = len(silent) + len(missing) + len(errors)
+        print(f"\n{'FAIL' if failed else 'PASS'}: {failed} damaged, missing or unreadable, "
+              f"{len(edited)} changed, {len(moved)} moved, {len(added)} added")
+        
+        if silent:
+            print("Restore the corrupted files from a backup before updating the list.")
+        if UserInput.yes_no("\nUpdate the list to match the folder as it is now?"):
+            # Unreadable files keep their old checksum
+            kept = {n: recorded[n] for n in unread if n in recorded}
+            ChecksumOperations._write(list_path, {**kept, **current}, started)
+            print(f"Updated {list_path}")
+    
+    @staticmethod
+    def _section(title: str, items: list, separator: str = ": "):
+        if items:
+            print(f"\n{title} ({len(items)}):")
+            for item in items:
+                line = item if isinstance(item, str) else separator.join(item)
+                print("  " + line.encode(errors='replace').decode())
+    
+    @staticmethod
+    def _hash_all(directory: Path, list_path: Path, listed=()) -> Tuple[Dict[str, str], List[Tuple[str, str]]]:
+        """Hash the files below a directory, plus listed ones the scan skips (symlinks, other folders)"""
+        names = {str(f.relative_to(directory)) for f in FileScanner.scan(directory, recursive=True)}
+        names |= {n for n in listed if (directory / n).is_file()}
+        names -= {str(list_path.relative_to(directory))}
+        hashes, errors = {}, []
+        for i, name in enumerate(sorted(names), 1):
+            try:
+                hashes[name] = FileHash.calculate(directory / name, 'sha256')
+            except IOError as e:
+                errors.append((name, str(e.__context__ and e.__context__.strerror or e)))
+            print(f"\rHashing: {i}/{len(names)}", end='', flush=True)
+        print("\n" if names else "")
+        return hashes, errors
+    
+    @staticmethod
+    def _write(list_path: Path, hashes: Dict[str, str], created: datetime):
+        temp = list_path.with_name(list_path.name + ".tmp")
+        try:
+            with open(temp, 'w', encoding='utf-8', errors='surrogateescape', newline='') as f:
+                f.write(f"# Created {created.isoformat(timespec='microseconds')}\n")
+                for name in sorted(hashes):
+                    escaped = name.replace('\\', '\\\\').replace('\n', '\\n').replace('\r', '\\r')
+                    prefix = '\\' if escaped != name else ''
+                    f.write(f"{prefix}{hashes[name]}  {escaped}\n")
+            os.replace(temp, list_path)
+        finally:
+            temp.unlink(missing_ok=True)
+    
+    @staticmethod
+    def _read(list_path: Path) -> Tuple[Dict[str, str], datetime, int]:
+        recorded, invalid = {}, 0
+        created = datetime.fromtimestamp(list_path.stat().st_mtime)
+        with open(list_path, encoding='utf-8', errors='surrogateescape', newline='\n') as f:
+            for line in f:
+                line = line.rstrip('\r\n')
+                if line.startswith('#') or not line:
+                    try:
+                        created = datetime.fromisoformat(line[len("# Created "):])
+                    except ValueError:
+                        pass
+                    continue
+                match = re.fullmatch(r'(\\?)([0-9a-fA-F]{64}) [ *](.+)', line, re.DOTALL)
+                if not match:
+                    invalid += 1
+                    continue
+                escaped, digest, name = match.groups()
+                if escaped:
+                    name = re.sub(r'\\([\\nr])', lambda m: {'n': '\n', 'r': '\r'}.get(m[1], '\\'), name)
+                recorded[os.path.normpath(name)] = digest.lower()
+        return recorded, created, invalid
+
+
 class DirectoryOperations:
     """Directory manipulation operations"""
     
     @staticmethod
     def delete_empty_dirs(directory: Path):
-        """Recursively delete empty directories"""
+        """Recursively delete empty directories below the given one"""
         deleted = 0
         
         for root, dirs, files in os.walk(directory, topdown=False):
             root_path = Path(root)
             
-            if not any(root_path.iterdir()):
-                try:
+            if root_path == directory:
+                continue
+            
+            try:
+                if not any(root_path.iterdir()):
                     root_path.rmdir()
                     print(f"Deleted: {root_path}")
                     deleted += 1
-                except Exception as e:
-                    print(f"Error deleting {root_path}: {e}")
+            except Exception as e:
+                print(f"Error deleting {root_path}: {e}")
         
         print(f"\nDeleted {deleted} empty directories")
     
@@ -359,11 +544,9 @@ class DirectoryOperations:
             
             for filename in files:
                 src = root_path / filename
-                dst = directory / filename
-                dst = PathUtils.ensure_unique(dst)
                 
                 try:
-                    shutil.move(str(src), str(dst))
+                    PathUtils.move_into(src, directory)
                     print(f"Moved: {filename}")
                     moved += 1
                 except Exception as e:
@@ -377,8 +560,8 @@ class DirectoryOperations:
     @staticmethod
     def compare_directories():
         """Compare two directories and generate report"""
-        dir1 = PathUtils.get_valid_path("First directory: ")
-        dir2 = PathUtils.get_valid_path("Second directory: ")
+        dir1 = PathUtils.get_directory("First directory: ")
+        dir2 = PathUtils.get_directory("Second directory: ")
         
         print("\nScanning directories...")
         
@@ -391,22 +574,27 @@ class DirectoryOperations:
         unique_to_dir1 = []
         unique_to_dir2 = []
         identical = []
+        unreadable = []
         
         for item in sorted(all_items):
             if item in items1 and item in items2:
-                if items1[item] != items2[item]:
-                    differences.append(item)
-                else:
-                    identical.append(item)
+                try:
+                    if DirectoryOperations._same(dir1, dir2, item, items1[item], items2[item]):
+                        identical.append(item)
+                    else:
+                        differences.append(item)
+                except OSError:
+                    unreadable.append(item)
             elif item in items1:
                 unique_to_dir1.append(item)
             else:
                 unique_to_dir2.append(item)
         
         # Generate report
-        log_path = Config.LOG_DIR / "comparison_log.txt"
+        log_dir = Config.LOG_DIR if Config.LOG_DIR.is_dir() else Path.home()
+        log_path = log_dir / "comparison_log.txt"
         
-        with open(log_path, 'w') as f:
+        with open(log_path, 'w', encoding='utf-8', errors='surrogateescape') as f:
             f.write("=" * 70 + "\n")
             f.write("DIRECTORY COMPARISON REPORT\n")
             f.write("=" * 70 + "\n\n")
@@ -435,40 +623,80 @@ class DirectoryOperations:
             write_section("Items only in directory 1", unique_to_dir1)
             write_section("Items only in directory 2", unique_to_dir2)
             write_section("Identical items in both directories", identical)
+            if unreadable:
+                write_section("Items that could not be read", unreadable)
         
         print(f"\nComparison complete!")
         print(f"Log saved to: {log_path}")
     
     @staticmethod
-    def _scan_items(directory: Path) -> Dict[str, str]:
-        """Scan directory and return relative paths with hashes/types"""
+    def _scan_items(directory: Path) -> Dict[str, object]:
+        """Map relative paths to "DIR", a link target or a file size"""
         items = {}
         
         for root, dirs, files in os.walk(directory):
-            root_path = Path(root)
-            
-            # Add directories
-            for dirname in dirs:
-                dir_path = root_path / dirname
-                rel_path = dir_path.relative_to(directory)
-                items[str(rel_path)] = "DIR"
-            
-            # Add files with hashes
-            for filename in files:
-                file_path = root_path / filename
-                rel_path = file_path.relative_to(directory)
+            for name in dirs + files:
+                path = Path(root) / name
+                rel_path = str(path.relative_to(directory))
                 
                 try:
-                    file_hash = FileHash.calculate(file_path)
-                    items[str(rel_path)] = file_hash
-                except IOError:
-                    items[str(rel_path)] = "ERROR"
+                    if path.is_symlink():
+                        items[rel_path] = f"LINK {os.readlink(path)}"
+                    elif path.is_dir():
+                        items[rel_path] = "DIR"
+                    elif path.is_file():
+                        items[rel_path] = path.stat().st_size
+                    else:
+                        items[rel_path] = "SPECIAL"
+                except OSError:
+                    items[rel_path] = "ERROR"
         
         return items
+    
+    @staticmethod
+    def _same(dir1: Path, dir2: Path, item: str, kind1: object, kind2: object) -> bool:
+        """Compare one item; contents are only hashed when both files have the same size"""
+        if "ERROR" in (kind1, kind2):
+            raise OSError(f"unreadable: {item}")
+        if kind1 != kind2:
+            return False
+        if isinstance(kind1, str):
+            return True
+        return FileHash.calculate(dir1 / item, 'sha256') == FileHash.calculate(dir2 / item, 'sha256')
 
 
 class FileNaming:
     """File renaming operations"""
+    
+    @staticmethod
+    def delete_by_keyword(directory: Path, keyword: str, recursive: bool = False):
+        """Delete files whose name contains the keyword, after listing them"""
+        matches = [
+            path for path in FileScanner.scan(directory, recursive=recursive, symlinks=True)
+            if keyword and keyword.lower() in path.name.lower()
+        ]
+        
+        if not matches:
+            print("No matching files found")
+            return
+        
+        print(f"\nFound {len(matches)} files:")
+        for filepath in matches:
+            print(f"  {filepath.relative_to(directory)}")
+        
+        if not UserInput.yes_no("\nDelete these files?"):
+            print("Cancelled")
+            return
+        
+        deleted = 0
+        for filepath in matches:
+            try:
+                filepath.unlink()
+                deleted += 1
+            except Exception as e:
+                print(f"Error deleting {filepath.name}: {e}")
+        
+        print(f"\nDeleted {deleted} files")
     
     @staticmethod
     def random_names(directory: Path, recursive: bool = False):
@@ -499,17 +727,16 @@ class FileNaming:
     
     @staticmethod
     def capitalize_names(directory: Path, recursive: bool = False):
-        """Capitalize first letter of file/directory names"""
+        """Capitalize first letter of file/directory names, leaving the rest as it is"""
         files = FileScanner.scan(directory, recursive=recursive)
         renamed = 0
         
         for filepath in files:
             try:
-                new_name = filepath.name.capitalize()
+                new_name = filepath.name[:1].upper() + filepath.name[1:]
                 if new_name != filepath.name:
-                    new_path = filepath.parent / new_name
-                    filepath.rename(new_path)
-                    print(f"{filepath.name} → {new_name}")
+                    new_path = PathUtils.rename(filepath, new_name)
+                    print(f"{filepath.name} → {new_path.name}")
                     renamed += 1
             except Exception as e:
                 print(f"Error: {filepath.name}: {e}")
@@ -519,12 +746,11 @@ class FileNaming:
             for root, dirs, _ in os.walk(directory, topdown=False):
                 for dirname in dirs:
                     dir_path = Path(root) / dirname
-                    new_name = dirname.capitalize()
+                    new_name = dirname[:1].upper() + dirname[1:]
                     if new_name != dirname:
                         try:
-                            new_path = Path(root) / new_name
-                            dir_path.rename(new_path)
-                            print(f"{dirname}/ → {new_name}/")
+                            new_path = PathUtils.rename(dir_path, new_name)
+                            print(f"{dirname}/ → {new_path.name}/")
                             renamed += 1
                         except Exception as e:
                             print(f"Error: {dirname}: {e}")
@@ -562,43 +788,29 @@ class FileNaming:
                 if modified:
                     # Clean up multiple spaces
                     new_name = re.sub(r'\s+', ' ', new_name).strip()
-                    new_path = filepath.parent / new_name
-                    
-                    filepath.rename(new_path)
-                    print(f"{filepath.name} → {new_name}")
+                    new_path = PathUtils.rename(filepath, new_name)
+                    print(f"{filepath.name} → {new_path.name}")
                     renamed += 1
             except Exception as e:
                 print(f"Error: {filepath.name}: {e}")
         
         print(f"\nRenamed {renamed} files")
     
+    # " (1080p_30fps_H264-128kbit_AAC)", " (152kbit_Opus)", " (720p_aac)", " [1080]", "[720p]"
+    MEDIA_DETAIL = re.compile(
+        r'\s*(?:'
+        r'\((?:\d{3,4}p_\d+fps_[\w. ]+-)?\d+kbit_\w+\)'
+        r'|\(\d{3,4}p_aac\)'
+        r'|\[(?:144|240|360|480|720|1080|1440|2160)p?\]'
+        r')',
+        re.IGNORECASE
+    )
+    
     @staticmethod
-    def rename_detailed_files(directory: Path):
-        """Remove trailing spaces and specific media keywords from filenames"""
-        # Predefined keywords for media files
-        keywords = [
-            " (128kbit_AAC)", " (192kbit_AAC)", " (720p_30fps_H264-128kbit_AAC)",
-            " (1080p_24fps_H264-128kbit_AAC)", " (480p_30fps_H264-128kbit_AAC)",
-            " (1080p_30fps_H264-128kbit_AAC)", " (2160p_30fps_VP9 LQ-128kbit_AAC)",
-            " (360p_30fps_H264-128kbit_AAC)", " (360p_30fps_H264-96kbit_AAC)",
-            " (1080p_6fps_H264-128kbit_AAC)", " (360p_25fps_H264-128kbit_AAC)",
-            " (480p_25fps_H264-128kbit_AAC)", " (720p_24fps_H264-192kbit_AAC)",
-            " (240p_24fps_H264-96kbit_AAC)", " (1080p_60fps_H264-128kbit_AAC)",
-            " (720p_30fps_H264-192kbit_AAC)", " (2160p_24fps_VP9 LQ-128kbit_AAC)",
-            " (2048p_25fps_VP9 LQ-128kbit_AAC)", " (470p_30fps_H264-128kbit_AAC)",
-            " (1080p_25fps_H264-128kbit_AAC)", " (864p_24fps_H264-128kbit_AAC)",
-            " (720p_25fps_H264-128kbit_AAC)", " (2160p_25fps_VP9 LQ-128kbit_AAC)",
-            " (1440p_30fps_H264-128kbit_AAC)", " (720p_24fps_H264-128kbit_AAC)",
-            " (1080p_30fps_AV1-128kbit_AAC)", " (720p_6fps_H264-128kbit_AAC)",
-            " (240p_30fps_H264-96kbit_AAC)", " (720p_25fps_H264-192kbit_AAC)",
-            " (480p_30fps_VP9-128kbit_AAC)", " (1080p_24fps_AV1-128kbit_AAC)",
-            " (240p_25fps_H264-96kbit_AAC)", " (336p_20fps_H264-96kbit_AAC)",
-            " (152kbit_Opus)", " (720p_aac)", " [1080]", "[720p]", " [360p]",
-            " [240]", " [144]", " (720p_60fps_H264-128kbit_AAC)"
-        ]
-        
+    def rename_detailed_files(directory: Path, recursive: bool = False):
+        """Remove trailing spaces and download quality details from media filenames"""
         media_exts = {'.mp4', '.m4a', '.ogg', '.webm', '.avi', '.mkv', '.wmv', '.mp3', '.opus'}
-        files = FileScanner.scan(directory, media_exts)
+        files = FileScanner.scan(directory, media_exts, recursive)
         
         if not files:
             print("No media files found")
@@ -608,19 +820,11 @@ class FileNaming:
         
         for filepath in files:
             try:
-                # Remove trailing spaces from stem
-                stem = filepath.stem.rstrip()
-                new_name = stem + filepath.suffix
+                stem = FileNaming.MEDIA_DETAIL.sub('', filepath.stem).rstrip()
                 
-                # Remove keywords
-                for keyword in keywords:
-                    if keyword in new_name:
-                        new_name = new_name.replace(keyword, '')
-                
-                if new_name != filepath.name:
-                    new_path = filepath.parent / new_name
-                    filepath.rename(new_path)
-                    print(f"{filepath.name} → {new_name}")
+                if stem and stem != filepath.stem:
+                    new_path = PathUtils.rename(filepath, stem + filepath.suffix)
+                    print(f"{filepath.name} → {new_path.name}")
                     renamed += 1
             except Exception as e:
                 print(f"Error: {filepath.name}: {e}")
@@ -704,14 +908,11 @@ class FileOrganization:
             if not ext:
                 ext = "no_extension"
             
-            target_dir = directory / ext
-            target_dir.mkdir(exist_ok=True)
-            
-            target_path = target_dir / filepath.name
-            
-            if not target_path.exists():
-                shutil.move(str(filepath), str(target_path))
+            try:
+                PathUtils.move_into(filepath, directory / ext)
                 moved += 1
+            except Exception as e:
+                print(f"Error moving {filepath.name}: {e}")
         
         print(f"Moved {moved} files")
     
@@ -746,14 +947,8 @@ class FileOrganization:
             if filepath.parent.name == category:
                 continue
             
-            target_dir = directory / category
-            target_dir.mkdir(exist_ok=True)
-            
-            target_path = target_dir / filepath.name
-            target_path = PathUtils.ensure_unique(target_path)
-            
             try:
-                shutil.move(str(filepath), str(target_path))
+                PathUtils.move_into(filepath, directory / category)
                 counts[category] += 1
             except Exception as e:
                 print(f"Error moving {filepath.name}: {e}")
@@ -797,26 +992,27 @@ class FileOrganization:
         misc_dir = directory / "Misc"
         moved = 0
         created = 0
+        misc = 0
         
         for title, files_list in title_map.items():
-            if len(files_list) > 1:
-                # Multiple files: create folder
-                target_dir = directory / title
-                target_dir.mkdir(exist_ok=True)
-                created += 1
-                
-                for filepath in files_list:
-                    target_path = target_dir / filepath.name
-                    shutil.move(str(filepath), str(target_path))
-                    moved += 1
-            else:
-                # Single file: move to Misc
-                misc_dir.mkdir(exist_ok=True)
-                target_path = misc_dir / files_list[0].name
-                shutil.move(str(files_list[0]), str(target_path))
+            # Titles with a single file go to Misc
+            grouped = len(files_list) > 1
+            target_dir = directory / title if grouped else misc_dir
+            created += grouped and not target_dir.exists()
+            
+            for filepath in files_list:
+                try:
+                    PathUtils.move_into(filepath, target_dir)
+                    if grouped:
+                        moved += 1
+                    else:
+                        misc += 1
+                except Exception as e:
+                    print(f"Error moving {filepath.name}: {e}")
         
         print(f"Created {created} title folders")
         print(f"Moved {moved} grouped files")
+        print(f"Moved {misc} single files to Misc")
 
 
 class ImageOperations:
@@ -866,12 +1062,10 @@ class ImageOperations:
                     category = "Other"
 
                 target_dir = directory / year / month / category
-                target_dir.mkdir(parents=True, exist_ok=True)
+                if filepath.parent == target_dir:
+                    continue
 
-                target_path = target_dir / filepath.name
-                target_path = PathUtils.ensure_unique(target_path)
-
-                shutil.move(str(filepath), str(target_path))
+                PathUtils.move_into(filepath, target_dir)
                 print(f"{filepath.name} → {year}/{month}/{category}/")
                 moved += 1
 
@@ -895,9 +1089,10 @@ class ImageOperations:
         # 1. EXIF for images
         if IMAGING_AVAILABLE and ext in Config.IMAGE_EXTS:
             try:
-                img = Image.open(filepath)
-                if 'exif' in img.info:
-                    exif_data = piexif.load(img.info['exif'])
+                with Image.open(filepath) as img:
+                    exif_raw = img.info.get('exif')
+                if exif_raw:
+                    exif_data = piexif.load(exif_raw)
 
                     # Try DateTimeOriginal first, then DateTime
                     if piexif.ExifIFD.DateTimeOriginal in exif_data.get('Exif', {}):
@@ -920,7 +1115,9 @@ class ImageOperations:
                     # MP4/AAC: ©day
                     for tag in ('TDRC', 'TYER', 'DATE', 'date', '©day'):
                         if tag in audio:
-                            val = str(audio[tag])
+                            val = audio[tag]
+                            # Vorbis and MP4 tags are lists
+                            val = str(val[0]) if isinstance(val, list) and val else str(val)
                             # Full ISO date (YYYY-MM-DD) or bare year
                             try:
                                 return datetime.strptime(val[:10], "%Y-%m-%d")
@@ -941,7 +1138,7 @@ class ImageOperations:
                     '-s3',   # bare values, one per line
                     str(filepath),
                 ],
-                capture_output=True, text=True, timeout=5
+                capture_output=True, text=True, errors='replace', timeout=15
             )
             if result.returncode == 0 and result.stdout.strip():
                 # Use the first non-empty date returned
@@ -950,10 +1147,10 @@ class ImageOperations:
                     if not line:
                         continue
                     try:
-                        return datetime.strptime(line, "%Y:%m:%d %H:%M:%S")
+                        return datetime.strptime(line[:19], "%Y:%m:%d %H:%M:%S")
                     except ValueError:
                         pass
-        except (FileNotFoundError, subprocess.TimeoutExpired, Exception):
+        except (OSError, subprocess.SubprocessError):
             pass
 
         # 4. File modification time
@@ -962,6 +1159,28 @@ class ImageOperations:
 
 class DateFinder:
     """Find files by creation/modification date"""
+    
+    @staticmethod
+    def _birth_times(files: List[Path]) -> Dict[Path, float]:
+        """Creation times; empty where the platform or filesystem does not record them"""
+        births = {}
+        if files and hasattr(files[0].stat(), 'st_birthtime'):
+            for path in files:
+                births[path] = path.stat().st_birthtime
+            return births
+        
+        # GNU stat reads the birth time that Python's os.stat leaves out on Linux
+        for start in range(0, len(files), 500):
+            batch = files[start:start + 500]
+            try:
+                result = subprocess.run(['stat', '-c', '%W', '--', *map(str, batch)],
+                                        capture_output=True, text=True)
+            except OSError:
+                break
+            values = result.stdout.split()
+            if len(values) == len(batch):
+                births.update((path, int(v)) for path, v in zip(batch, values) if v.isdigit() and int(v) > 0)
+        return births
     
     @staticmethod
     def find_by_date(directory: Path):
@@ -988,27 +1207,26 @@ class DateFinder:
         print(f"\nSearching for files created between {start_date.date()} and {end_date.date()}...")
         
         found = []
+        files = FileScanner.scan(directory, recursive=True)
+        births = DateFinder._birth_times(files)
         
-        for filepath in FileScanner.scan(directory, recursive=True):
+        for filepath in files:
             try:
-                # Try to get birth time (creation time)
-                stat_info = filepath.stat()
-                
-                # Use st_birthtime if available (macOS), otherwise use st_ctime (Linux)
-                if hasattr(stat_info, 'st_birthtime'):
-                    created = datetime.fromtimestamp(stat_info.st_birthtime)
+                if filepath in births:
+                    label, stamp = "created", births[filepath]
                 else:
-                    created = datetime.fromtimestamp(stat_info.st_ctime)
+                    label, stamp = "modified", filepath.stat().st_mtime
                 
-                if start_date <= created < end_date:
-                    found.append((filepath, created))
-            except Exception:
-                pass
+                date = datetime.fromtimestamp(stamp)
+                if start_date <= date < end_date:
+                    found.append((filepath, label, date))
+            except (OSError, ValueError, OverflowError) as e:
+                print(f"Error: {filepath}: {e}")
         
         if found:
             print(f"\nFound {len(found)} files:\n")
-            for filepath, created in found:
-                print(f"{filepath} (created: {created.strftime('%Y-%m-%d')})")
+            for filepath, label, date in found:
+                print(f"{filepath} ({label}: {date.strftime('%Y-%m-%d')})")
         else:
             print("\nNo files found in that date range")
 
@@ -1023,11 +1241,10 @@ def show_menu(commands: List[str], selected: int):
     print("\033[1m  Archivist Tools\033[0m")
     print("  ---------------\n")
     
+    # Leave out the blank lines when the menu would not fit the terminal
+    end = "\n\n" if shutil.get_terminal_size().lines > 2 * len(commands) + 3 else "\n"
     for i, cmd in enumerate(commands):
-        if i == selected:
-            print(f"\033[1m➤ {cmd}\033[0m\n")
-        else:
-            print(f"  {cmd}\n")
+        print(f"\033[1m➤ {cmd}\033[0m" if i == selected else f"  {cmd}", end=end)
 
 
 def run_command(cmd: str):
@@ -1035,83 +1252,80 @@ def run_command(cmd: str):
     clear()
     
     try:
-        if cmd == "Change Hash":
-            directory = PathUtils.get_valid_path("Directory path: ")
+        if cmd == "Change File Hashes":
+            directory = PathUtils.get_directory()
             recursive = UserInput.yes_no("Apply recursively?")
             HashOperations.change_hashes(directory, recursive)
         
-        elif cmd == "Compare Directories":
+        elif cmd == "Compare Folders":
             DirectoryOperations.compare_directories()
         
-        elif cmd == "Delete Duplicate":
-            directory = PathUtils.get_valid_path("Directory path: ")
+        elif cmd == "Create Checksum List":
+            ChecksumOperations.create(PathUtils.get_directory())
+        
+        elif cmd == "Verify Checksum List":
+            ChecksumOperations.verify(PathUtils.get_valid_path("Directory or checksum file: "))
+        
+        elif cmd == "Delete Duplicate Files":
+            directory = PathUtils.get_directory()
             recursive = UserInput.yes_no("Apply recursively?")
             HashOperations.remove_duplicates(directory, recursive)
         
         elif cmd == "Delete Empty Folders":
-            directory = PathUtils.get_valid_path("Directory path: ")
+            directory = PathUtils.get_directory()
             DirectoryOperations.delete_empty_dirs(directory)
         
-        elif cmd == "Delete Filename Keyword":
-            directory = PathUtils.get_valid_path("Directory path: ")
+        elif cmd == "Delete Files by Keyword":
+            directory = PathUtils.get_directory()
             keyword = input("Enter keyword to delete files containing it: ").strip()
-            recursive = UserInput.yes_no("Apply recursively?")
-            
-            files = FileScanner.scan(directory, recursive=recursive)
-            deleted = []
-            
-            for filepath in files:
-                if keyword.lower() in filepath.name.lower():
-                    try:
-                        filepath.unlink()
-                        deleted.append(filepath)
-                        print(f"Deleted: {filepath.name}")
-                    except Exception as e:
-                        print(f"Error deleting {filepath.name}: {e}")
-            
-            print(f"\nDeleted {len(deleted)} files")
+            if not keyword:
+                print("Error: Keyword cannot be empty")
+            else:
+                recursive = UserInput.yes_no("Apply recursively?")
+                FileNaming.delete_by_keyword(directory, keyword, recursive)
         
-        elif cmd == "Empty Directory Contents":
-            directory = PathUtils.get_valid_path("Directory path: ")
+        elif cmd == "Flatten Folder":
+            directory = PathUtils.get_directory()
             DirectoryOperations.flatten_directory(directory)
         
-        elif cmd == "Find by Date":
-            directory = PathUtils.get_valid_path("Directory to search: ")
+        elif cmd == "Find Files by Date":
+            directory = PathUtils.get_directory("Directory to search: ")
             DateFinder.find_by_date(directory)
         
-        elif cmd == "Give Random Name":
-            directory = PathUtils.get_valid_path("Directory path: ")
+        elif cmd == "Randomize Filenames":
+            directory = PathUtils.get_directory()
             recursive = UserInput.yes_no("Apply recursively?")
             FileNaming.random_names(directory, recursive)
         
-        elif cmd == "Mass Uppercase":
-            directory = PathUtils.get_valid_path("Directory path: ")
+        elif cmd == "Capitalize Filenames":
+            directory = PathUtils.get_directory()
             recursive = UserInput.yes_no("Apply recursively?")
             FileNaming.capitalize_names(directory, recursive)
         
-        elif cmd == "Rename Detailed Files":
-            directory = PathUtils.get_valid_path("Directory path: ")
-            FileNaming.rename_detailed_files(directory)
+        elif cmd == "Clean Media Filenames":
+            directory = PathUtils.get_directory()
+            recursive = UserInput.yes_no("Apply recursively?")
+            FileNaming.rename_detailed_files(directory, recursive)
         
-        elif cmd == "Rename Folder Keyword":
-            directory = PathUtils.get_valid_path("Directory path: ")
+        elif cmd == "Rename Folders by Keyword":
+            directory = PathUtils.get_directory()
             FolderNaming.bulk_rename_by_keyword(directory)
         
-        elif cmd == "Sort by File Format":
-            directory = PathUtils.get_valid_path("Directory path: ")
+        elif cmd == "Sort by Extension":
+            directory = PathUtils.get_directory()
             FileOrganization.by_extension(directory)
         
-        elif cmd == "Sort by Filetype":
-            directory = PathUtils.get_valid_path("Directory path: ")
+        elif cmd == "Sort by Category":
+            directory = PathUtils.get_directory()
             recursive = UserInput.yes_no("Apply recursively?")
             FileOrganization.by_type(directory, recursive)
         
         elif cmd == "Sort by Title":
-            directory = PathUtils.get_valid_path("Directory path: ")
+            directory = PathUtils.get_directory()
             FileOrganization.by_title(directory)
         
         elif cmd == "Sort by Year":
-            directory = PathUtils.get_valid_path("Directory path: ")
+            directory = PathUtils.get_directory()
             recursive = UserInput.yes_no("Apply recursively?")
             ImageOperations.organize_by_year(directory, recursive)
         
@@ -1132,22 +1346,27 @@ def run_command(cmd: str):
 
 def main():
     """Main program loop"""
+    if not sys.stdin.isatty():
+        sys.exit("Error: Archivist Tools needs an interactive terminal")
+
     commands = [
-        "Change Hash",
-        "Compare Directories",
-        "Delete Duplicate",
+        "Capitalize Filenames",
+        "Change File Hashes",
+        "Clean Media Filenames",
+        "Compare Folders",
+        "Create Checksum List",
+        "Delete Duplicate Files",
         "Delete Empty Folders",
-        "Delete Filename Keyword",
-        "Empty Directory Contents",
-        "Find by Date",
-        "Give Random Name",
-        "Mass Uppercase",
-        "Rename Detailed Files",
-        "Rename Folder Keyword",
-        "Sort by File Format",
-        "Sort by Filetype",
+        "Delete Files by Keyword",
+        "Find Files by Date",
+        "Flatten Folder",
+        "Randomize Filenames",
+        "Rename Folders by Keyword",
+        "Sort by Category",
+        "Sort by Extension",
         "Sort by Title",
         "Sort by Year",
+        "Verify Checksum List",
         "Quit"
     ]
     
