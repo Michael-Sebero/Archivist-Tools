@@ -1284,7 +1284,7 @@ def run_command(cmd: str):
                 recursive = UserInput.yes_no("Apply recursively?")
                 FileNaming.delete_by_keyword(directory, keyword, recursive)
         
-        elif cmd == "Flatten Folder":
+        elif cmd == "Empty Directory Contents":
             directory = PathUtils.get_directory()
             DirectoryOperations.flatten_directory(directory)
         
@@ -1359,7 +1359,7 @@ def main():
         "Delete Empty Folders",
         "Delete Files by Keyword",
         "Find Files by Date",
-        "Flatten Folder",
+        "Empty Directory Contents",
         "Randomize Filenames",
         "Rename Folders by Keyword",
         "Sort by Category",
