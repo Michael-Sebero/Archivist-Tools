@@ -16,13 +16,6 @@ This capitalizes the first letter of file and folder names.
 ## Change File Hashes
 This changes the hash of files in a given directory.
 
-## Clean Media Filenames
-This mass renames a whole directory which contains media with long names recursively in a given directory.
-
-Before: `Historical_Footage (480p_30fps_H264-128kbit_AAC).mp4` 
-
-After: `Historical_Footage.mp4`
-
 ## Compare Folders
 This compares two directories and exports the results to a file on the desktop.
 

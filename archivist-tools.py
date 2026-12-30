@@ -795,41 +795,6 @@ class FileNaming:
                 print(f"Error: {filepath.name}: {e}")
         
         print(f"\nRenamed {renamed} files")
-    
-    # " (1080p_30fps_H264-128kbit_AAC)", " (152kbit_Opus)", " (720p_aac)", " [1080]", "[720p]"
-    MEDIA_DETAIL = re.compile(
-        r'\s*(?:'
-        r'\((?:\d{3,4}p_\d+fps_[\w. ]+-)?\d+kbit_\w+\)'
-        r'|\(\d{3,4}p_aac\)'
-        r'|\[(?:144|240|360|480|720|1080|1440|2160)p?\]'
-        r')',
-        re.IGNORECASE
-    )
-    
-    @staticmethod
-    def rename_detailed_files(directory: Path, recursive: bool = False):
-        """Remove trailing spaces and download quality details from media filenames"""
-        media_exts = {'.mp4', '.m4a', '.ogg', '.webm', '.avi', '.mkv', '.wmv', '.mp3', '.opus'}
-        files = FileScanner.scan(directory, media_exts, recursive)
-        
-        if not files:
-            print("No media files found")
-            return
-        
-        renamed = 0
-        
-        for filepath in files:
-            try:
-                stem = FileNaming.MEDIA_DETAIL.sub('', filepath.stem).rstrip()
-                
-                if stem and stem != filepath.stem:
-                    new_path = PathUtils.rename(filepath, stem + filepath.suffix)
-                    print(f"{filepath.name} → {new_path.name}")
-                    renamed += 1
-            except Exception as e:
-                print(f"Error: {filepath.name}: {e}")
-        
-        print(f"\nRenamed {renamed} files")
 
 
 class FolderNaming:
@@ -1302,11 +1267,6 @@ def run_command(cmd: str):
             recursive = UserInput.yes_no("Apply recursively?")
             FileNaming.capitalize_names(directory, recursive)
         
-        elif cmd == "Clean Media Filenames":
-            directory = PathUtils.get_directory()
-            recursive = UserInput.yes_no("Apply recursively?")
-            FileNaming.rename_detailed_files(directory, recursive)
-        
         elif cmd == "Rename Folders by Keyword":
             directory = PathUtils.get_directory()
             FolderNaming.bulk_rename_by_keyword(directory)
@@ -1352,7 +1312,6 @@ def main():
     commands = [
         "Capitalize Filenames",
         "Change File Hashes",
-        "Clean Media Filenames",
         "Compare Folders",
         "Create Checksum List",
         "Delete Duplicate Files",
